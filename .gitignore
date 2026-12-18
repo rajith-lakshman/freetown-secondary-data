@@ -1,0 +1,60 @@
+# ============================================================
+# .gitignore for freetown-secondary-data
+# ============================================================
+# Keep raw data OUT of Git. Data files are often large and have
+# their own licences. Download scripts recreate them from source.
+
+# ----- Raw data folders (downloaded by scripts) -----
+# Folders stay in git (empty, via .gitkeep); their contents are ignored
+data_raw/*
+!data_raw/.gitkeep
+data_processed/*
+!data_processed/.gitkeep
+
+# ----- Large output files -----
+maps/*.html
+outputs/figures/*.png
+outputs/figures/*.svg
+
+# ----- R-specific -----
+.Rhistory
+.RData
+.Rproj.user/
+*.Rproj
+
+# ----- renv: keep the lockfile, ignore the library itself -----
+renv/library/
+renv/local/
+renv/cellar/
+renv/staging/
+# (renv.lock and renv/activate.R ARE committed — they define the environment)
+!renv.lock
+!renv/activate.R
+!renv/settings.json
+
+# ----- Quarto build artefacts -----
+reports/*_files/
+reports/.quarto/
+reports/*.html
+_site/
+
+# ----- OS junk -----
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# ----- Temporary files -----
+*.tmp
+*.bak
+*.log
+
+# ----- Positron assistant state (local only) -----
+.posit/
+
+# ----- Rendered HTML and its support folders -----
+*_files/
+README.html
+docs/*.html
+
+# ----- Report figures for the Markdown report (kept) -----
+!reports/freetown_rainfall_floods_files/

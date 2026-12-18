@@ -1,0 +1,483 @@
+---
+title: "Historical Rainfall Patterns and Flood Exposure in Freetown, Sierra Leone"
+subtitle: "A reproducible data analysis using CHIRPS, Dartmouth Flood Observatory, and WorldPop"
+author:
+  - name: "Rajith Lakshman"
+date: last-modified
+date-format: "MMMM YYYY"
+
+# Document format options
+format:
+  gfm:
+    toc: true
+    toc-depth: 3
+    fig-width: 9
+    fig-height: 5
+    fig-dpi: 150
+
+# Execution options: code is hidden so the Markdown reads as a report.
+# The code itself lives in scripts/ and in this file.
+execute:
+  echo: false
+  warning: false
+  message: false
+  cache: false
+
+# Bibliography (add your .bib file here when you have one)
+# bibliography: references.bib
+---
+
+```{r setup, include=FALSE}
+# Load shared project paths and settings
+source(here::here("scripts", "00_setup.R"))
+
+# Load all required libraries for this document
+library(tidyverse)
+library(lubridate)
+library(sf)
+library(terra)
+library(tmap)
+library(knitr)
+library(scales)
+library(patchwork)
+```
+
+# Introduction
+
+Freetown is the capital and largest city of Sierra Leone, with a population of
+about 1.04 million in the study box (WorldPop 2020). The city sits on
+the Sierra Leone Peninsula, flanked to the north and east by steep hills
+(exceeding 800 m) and to the west and south by the Atlantic Ocean. This
+topography creates acute vulnerability to flash flooding: intense rainfall on
+the hills generates rapid runoff that funnels through the city's drainage
+channels and low-lying coastal areas.
+
+Freetown receives among the highest annual rainfall totals of any capital city
+in the world — typically 3,000–4,000 mm per year — concentrated almost
+entirely in a **June–October wet season** driven by the West African Monsoon
+(ITCZ migration). The 2017 mudslide and flooding event, which killed over
+1,000 people and displaced tens of thousands, illustrates the devastating
+consequences of extreme rainfall on a city with inadequate drainage
+infrastructure and high residential density on steep slopes.
+
+This report examines:
+
+1. Historical rainfall patterns using CHIRPS satellite-gauge merged precipitation data
+2. Extreme rainfall events over the period 2015–2025
+3. The relationship between rainfall extremes and recorded flood events
+4. Flood-exposed populations and health infrastructure
+
+## Data Sources
+
+| Dataset | Period | Resolution | Source |
+|---|---|---|---|
+| CHIRPS Daily/Monthly | 2015–2025 | ~5.5 km | UCSB CHG |
+| DFO Flood Archive | 1985–2023 | Event points | Dartmouth Flood Obs. |
+| SRTM Elevation | 2000 | ~30 m | NASA/USGS via elevatr |
+| WorldPop | 2020 | 100 m | WorldPop Project |
+| JRC Global Surface Water | 1984–2021 | 30 m | JRC/Google |
+| OSM health facilities | Current | Points | HOT OpenStreetMap export via HDX |
+
+---
+
+# Freetown in Context
+
+```{r context-map, fig.cap="Location of Freetown and administrative boundaries of Sierra Leone"}
+#| label: fig-context
+
+# Load admin boundaries
+adm2_file <- file.path(DIR_RAW_BOUNDARIES, "sle_gadm_adm2.gpkg")
+adm0_file <- file.path(DIR_RAW_BOUNDARIES, "sle_gadm_adm0.gpkg")
+
+if (file.exists(adm2_file) && file.exists(adm0_file)) {
+  sle_adm2    <- sf::st_read(adm2_file, quiet = TRUE)
+  sle_country <- sf::st_read(adm0_file, quiet = TRUE)
+
+  # Highlight Freetown district
+  freetown_dist <- sle_adm2 |>
+    dplyr::filter(grepl(config$adm_name, NAME_2, ignore.case = TRUE))
+
+  ggplot() +
+    geom_sf(data = sle_adm2, fill = "lightyellow", colour = "grey60",
+            linewidth = 0.3) +
+    geom_sf(data = sle_country, fill = NA, colour = "black", linewidth = 0.8) +
+    geom_sf(data = freetown_dist, fill = "tomato", colour = "darkred",
+            linewidth = 0.5, alpha = 0.7) +
+    annotate("text", x = -13.23, y = 8.49, label = "Freetown",
+             fontface = "bold", size = 3.5) +
+    coord_sf(xlim = c(-13.5, -10.3), ylim = c(6.9, 9.9)) +
+    labs(
+      title   = "Sierra Leone — Districts",
+      caption = "Source: GADM"
+    ) +
+    theme_minimal(base_size = 11)
+} else {
+  message("Boundary files not yet downloaded. Run scripts/01_download_boundaries.R")
+}
+```
+
+---
+
+# Rainfall Climatology
+
+## Annual Rainfall
+
+```{r annual-rainfall, fig.cap="Annual rainfall totals at Freetown (hydrological years, May–April)"}
+#| label: fig-annual
+
+annual_file <- file.path(DIR_PROC_CLIMATE, "chirps_annual_summary.csv")
+
+if (file.exists(annual_file)) {
+  chirps_annual <- readr::read_csv(annual_file, show_col_types = FALSE)
+
+  ggplot(chirps_annual, aes(x = hydro_year, y = annual_rainfall_mm)) +
+    geom_col(aes(fill = anomaly_mm > 0), width = 0.8, show.legend = FALSE) +
+    scale_fill_manual(values = c("TRUE" = "#2166AC", "FALSE" = "#D73027")) +
+    geom_hline(aes(yintercept = lta_mm),
+               linetype = "dashed", colour = "black") +
+    scale_x_continuous(breaks = seq(min(chirps_annual$hydro_year),
+                                    max(chirps_annual$hydro_year), by = 2)) +
+    scale_y_continuous(labels = scales::comma_format(suffix = " mm")) +
+    labs(
+      title    = "Annual Rainfall at Freetown (CHIRPS)",
+      subtitle = "Blue = above study-period mean; Red = below; dashed line = study-period mean",
+      x        = "Hydrological Year",
+      y        = "Total Rainfall (mm)",
+      caption  = "Source: CHIRPS v2.0 (Funk et al. 2015)"
+    ) +
+    theme_minimal(base_size = 11)
+} else {
+  knitr::knit_exit("Run scripts/05_process_climate.R to generate this figure.")
+}
+```
+
+## Seasonal Cycle
+
+```{r seasonal-cycle, fig.cap="Mean monthly rainfall at Freetown with 10th–90th percentile envelope"}
+#| label: fig-seasonal
+
+clim_file <- file.path(DIR_PROC_CLIMATE, "chirps_seasonal_climatology.csv")
+
+if (file.exists(clim_file)) {
+  chirps_clim <- readr::read_csv(clim_file, show_col_types = FALSE)
+
+  ggplot(chirps_clim, aes(x = month, y = mean_mm)) +
+    annotate("rect", xmin = 4.5, xmax = 10.5, ymin = -Inf, ymax = Inf,
+             fill = "#C6DBEF", alpha = 0.3) +
+    geom_ribbon(aes(ymin = p10_mm, ymax = p90_mm),
+                fill = "#4292C6", alpha = 0.3) +
+    geom_line(linewidth = 1.1, colour = "#08519C") +
+    geom_point(size = 2.5, colour = "#08519C") +
+    annotate("text", x = 7.5, y = max(chirps_clim$p90_mm) * 0.9,
+             label = "Wet season (May–Oct)", colour = "#08519C", size = 3.2) +
+    scale_x_continuous(breaks = 1:12, labels = month.abb) +
+    scale_y_continuous(labels = scales::comma_format(suffix = " mm")) +
+    labs(
+      title    = "Mean Monthly Rainfall Climatology — Freetown",
+      subtitle = "Mean ± 10th–90th percentile (2015–2025)",
+      x        = NULL,
+      y        = "Rainfall (mm)",
+      caption  = "Source: CHIRPS v2.0"
+    ) +
+    theme_minimal(base_size = 11)
+}
+```
+
+## Calendar Heatmap
+
+```{r calendar-heatmap, fig.height=10, fig.cap="Monthly rainfall as a calendar heatmap — darker = wetter"}
+#| label: fig-heatmap
+
+monthly_file <- file.path(DIR_PROC_CLIMATE, "chirps_monthly_freetown_point.csv")
+
+if (file.exists(monthly_file)) {
+  chirps_monthly <- readr::read_csv(monthly_file, show_col_types = FALSE) |>
+    dplyr::mutate(date = lubridate::ymd(date))
+
+  chirps_monthly |>
+    dplyr::mutate(
+      year       = lubridate::year(date),
+      month_label = lubridate::month(date, label = TRUE, abbr = TRUE)
+    ) |>
+    ggplot(aes(x = factor(month_label, levels = month.abb),
+               y = year, fill = rainfall_mm)) +
+    geom_tile(colour = "white", linewidth = 0.3) +
+    scale_fill_distiller(palette = "Blues", direction = 1,
+                         name = "Rainfall\n(mm)", na.value = "grey90") +
+    scale_y_reverse(breaks = seq(lubridate::year(min(chirps_monthly$date)),
+                                 lubridate::year(max(chirps_monthly$date)), by = 1)) +
+    labs(
+      title   = "Monthly Rainfall — Calendar Heatmap",
+      x       = NULL,
+      y       = "Year",
+      caption = "Source: CHIRPS v2.0"
+    ) +
+    theme_minimal(base_size = 11) +
+    theme(panel.grid = element_blank())
+}
+```
+
+---
+
+# Extreme Rainfall Events
+
+```{r extreme-table}
+#| label: tbl-extreme
+#| tbl-cap: "Top 20 wettest months at Freetown (CHIRPS, 2015–2025)"
+
+extreme_file <- file.path(DIR_PROC_CLIMATE, "chirps_extreme_months.csv")
+
+if (file.exists(extreme_file)) {
+  extreme_months <- readr::read_csv(extreme_file, show_col_types = FALSE)
+
+  extreme_months |>
+    dplyr::mutate(date = lubridate::ymd(date)) |>
+    dplyr::arrange(dplyr::desc(rainfall_mm)) |>
+    head(20) |>
+    dplyr::select(date, year, month_label, rainfall_mm) |>
+    dplyr::rename(
+      Date        = date,
+      Year        = year,
+      Month       = month_label,
+      `Rainfall (mm)` = rainfall_mm
+    ) |>
+    knitr::kable(digits = 0)
+}
+```
+
+---
+
+# Flood Events
+
+## Event Timeline
+
+```{r flood-timeline, fig.cap="Flood events in Sierra Leone (Dartmouth Flood Observatory)"}
+#| label: fig-flood-timeline
+
+flood_file <- file.path(DIR_PROC_FLOOD, "flood_events_sle.csv")
+
+if (file.exists(flood_file)) {
+  flood_events <- readr::read_csv(flood_file, show_col_types = FALSE) |>
+    dplyr::mutate(date_start = lubridate::ymd(date_start))
+
+  ggplot(flood_events, aes(x = date_start, y = deaths)) +
+    geom_point(aes(size = pmax(deaths, 1)), colour = "#2171B5",
+               alpha = 0.7) +
+    scale_size_continuous(name = "Deaths", range = c(1, 10),
+                          breaks = c(1, 10, 100, 1000)) +
+    scale_x_date(date_breaks = "5 years", date_labels = "%Y") +
+    scale_y_log10(labels = scales::comma) +
+    labs(
+      title    = "Flood Events in Sierra Leone",
+      subtitle = "y-axis log scale; size proportional to deaths",
+      x        = NULL,
+      y        = "Deaths (log scale)",
+      caption  = "Source: Dartmouth Flood Observatory"
+    ) +
+    theme_minimal(base_size = 11)
+}
+```
+
+## Rainfall–Flood Relationship
+
+```{r flood-rainfall, fig.cap="Monthly rainfall vs flood severity for DFO events"}
+#| label: fig-flood-rain
+
+flood_rain_file <- file.path(DIR_PROC_FLOOD, "flood_events_with_rainfall.csv")
+
+if (file.exists(flood_rain_file)) {
+  flood_rain <- readr::read_csv(flood_rain_file, show_col_types = FALSE) |>
+    dplyr::filter(!is.na(deaths), !is.na(rainfall_mm), deaths > 0)
+
+  if (nrow(flood_rain) >= 3) {
+    ggplot(flood_rain, aes(x = rainfall_mm, y = deaths)) +
+      geom_point(colour = "#2171B5", size = 3, alpha = 0.7) +
+      scale_y_log10(labels = scales::comma) +
+      labs(
+        title   = "Monthly Rainfall vs Flood Deaths",
+        x       = "CHIRPS Monthly Rainfall in Flood Start Month (mm)",
+        y       = "Deaths (log scale)",
+        caption = "Sources: CHIRPS v2.0; Dartmouth Flood Observatory"
+      ) +
+      theme_minimal(base_size = 11)
+  }
+} else {
+  cat("Run scripts/08_analysis_flood_exposure.R to generate this figure.")
+}
+```
+
+---
+
+# Population Exposure
+
+```{r pop-exposure-summary}
+#| label: tbl-exposure
+#| tbl-cap: "Estimated population in flood-prone areas of Freetown"
+
+exp_file <- file.path(DIR_TABLES, "population_exposure_summary.csv")
+
+if (file.exists(exp_file)) {
+  exp_df <- readr::read_csv(exp_file, show_col_types = FALSE)
+  exp_df |>
+    dplyr::mutate(
+      total_population   = scales::comma(total_population),
+      exposed_population = scales::comma(exposed_population),
+      pct_exposed        = paste0(pct_exposed, "%")
+    ) |>
+    dplyr::rename(
+      `Total Population`      = total_population,
+      `Exposed Population`    = exposed_population,
+      `Percentage Exposed (%)` = pct_exposed
+    ) |>
+    knitr::kable()
+} else {
+  cat("Run scripts/08_analysis_flood_exposure.R to generate this table.")
+}
+```
+
+---
+
+---
+
+# Health Facilities and Flood Exposure
+
+The map places the health facilities inside the study box against the
+flood-prone land mask (land cells only), and shows the Dartmouth Flood
+Observatory events recorded across the country. A facility counts as on
+flood-prone land when its location falls in a flood-prone cell. The proxy is
+coarse, so the counts show where to look rather than how much risk each
+facility faces. The code is in `scripts/12_plot_health_floods.R`.
+
+```{r health-flood-map, fig.cap="Health facilities in the study box by flood-prone land status (left), and DFO flood events in Sierra Leone (right)"}
+#| label: fig-health-flood
+#| fig-width: 12
+#| fig-height: 6.5
+
+invisible(source(here::here("scripts", "12_plot_health_floods.R")))
+```
+
+```{r health-flood-table}
+#| label: tbl-health-flood
+#| tbl-cap: "Health facilities in the derived study box by flood-prone land status"
+
+health_summary <- readr::read_csv(file.path(DIR_TABLES, "health_flood_summary.csv"),
+                                  show_col_types = FALSE)
+
+health_summary |>
+  dplyr::rename(
+    `Area`                       = area,
+    `Health facilities`          = health_facilities,
+    `On flood-prone land`        = on_flood_prone_land,
+    `Share on flood-prone land (%)` = pct_on_flood_prone_land
+  ) |>
+  knitr::kable()
+```
+
+# Discussion
+
+## Key Findings
+
+1. **Rainfall climatology**: Freetown receives most of its annual rainfall
+   between May and October, with August typically the wettest month (mean
+   916 mm in the CHIRPS series). The CHIRPS cell at the study-area centre
+   averages 3,564 mm per hydrological year over 2015 to 2024 (ten complete
+   years).
+
+2. **Extreme events**: Monthly totals above the 95th percentile (995 mm at
+   this cell) occurred in July or August in six years: 2016, 2017, 2019,
+   2022, 2023 and 2024. Such months are the main candidates for triggering
+   flash floods, although monthly totals cannot show the short bursts of rain
+   that usually cause flash floods.
+
+3. **Flood event record**: The DFO archive lists seven flood events for Sierra
+   Leone between 2002 and 2023. None of their footprint centroids lies inside
+   the study box, and the footprints are national in scale. The archive gives
+   400 deaths for August 2017; other published accounts of the combined
+   mudslide and flooding report more than 1,000 deaths.
+
+4. **Population exposure**: Of the 1.04 million people in the study box
+   (WorldPop 2020), about 344,000 (33%) live on land that the proxy flags as
+   flood-prone (elevation below 20 m or JRC surface water occurrence above
+   25%, land only). The proxy ignores drainage and how water moves across the
+   terrain, so the figure shows where exposure is concentrated rather than who
+   was flooded.
+
+5. **Health facilities**: 25 of the 82 health facilities in the study box (31%)
+   lie on flood-prone land (see the health and flood section).
+
+## Resolution constraints
+
+This analysis operates at city level and above. The approximately 5 km
+resolution of CHIRPS rainfall data means that neighbouring settlements
+within a city share essentially the same rainfall signal. Similarly, DFO
+flood event footprints are national-scale extents that cannot discriminate
+between individual neighbourhoods. Settlement-level disaster-risk
+assessment requires higher-resolution data sources and field-based
+observation that are beyond the scope of this pipeline.
+
+## Limitations
+
+- CHIRPS is a gridded, satellite-gauge merged product at ~5.5 km resolution.
+  Sub-district variability and orographic effects on the Sierra Leone Peninsula
+  hills are likely underestimated.
+- DFO events are largely based on news reports and may undercount smaller,
+  localised floods.
+- The flood-prone mask used here (elevation < 20 m OR JRC GSW > 25%) is a
+  simple proxy. A proper assessment would require a hydrodynamic model.
+- WorldPop 2020 figures do not capture post-2017 population redistribution.
+
+## Climate Resilience Implications
+
+Freetown's flood risk is a function of three interacting factors: **rainfall
+intensity**, **terrain** (steep hills draining to narrow coastal plains), and
+**exposure** (dense settlement in flood-prone areas). Climate projections for
+West Africa generally suggest intensification of wet season rainfall extremes,
+even if total annual precipitation remains similar. This implies increasing
+flood frequency and severity without adaptation measures.
+
+Priority interventions suggested by the data include:
+
+- Early warning systems linked to real-time rainfall monitoring
+- Drainage infrastructure upgrades in identified low-elevation zones
+- Resettlement or retrofit of housing in highest-risk areas
+- Strengthening health facility resilience in flood-exposed locations
+
+---
+
+# Methods and Reproducibility
+
+This report was produced using R and Quarto. All code is available at
+[GitHub](https://github.com/YOUR_USERNAME/freetown-secondary-data).
+The package environment is managed with `renv` (see `renv.lock`).
+
+To reproduce:
+
+```bash
+git clone https://github.com/YOUR_USERNAME/freetown-secondary-data.git
+cd freetown-secondary-data
+Rscript -e "renv::restore()"
+Rscript scripts/00_setup.R
+# ... run scripts 01–08 in order ...
+quarto render reports/freetown_rainfall_floods.qmd --to gfm
+```
+
+## Session Information
+
+```{r session-info}
+sessionInfo()
+```
+
+---
+
+# References
+
+- Funk, C., Peterson, P., Landsfeld, M., et al. (2015). The climate hazards
+  infrared precipitation with stations — a new environmental record for
+  monitoring extremes. *Scientific Data*, 2, 150066.
+- Tellman, B., Sullivan, J.A., Kuhn, C., et al. (2021). Satellite imaging
+  reveals increased proportion of population exposed to floods. *Nature*, 596,
+  80–86.
+- Pekel, J.F., Cottam, A., Gorelick, N., et al. (2016). High-resolution mapping
+  of global surface water and its long-term changes. *Nature*, 540, 418–422.
+- WorldPop (www.worldpop.org), School of Geography and Environmental Science,
+  University of Southampton.
